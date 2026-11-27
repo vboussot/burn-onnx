@@ -225,8 +225,15 @@ pub fn create_deferred_tensor_transposed(input: &Argument, path: &str) -> Option
     deferred_tensor(input, path, true)
 }
 
+/// The id a parameter is stored under: FNV-1a over its path, so the same graph writes the same weights file
+/// whenever it is imported, where a fresh random id would make every import's file differ.
+pub(crate) fn stable_param_id(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 fn deferred_tensor(input: &Argument, path: &str, transpose: bool) -> Option<PackTensor> {
-    use burn::module::ParamId;
     use burn::tensor::TensorData;
     use onnx_ir::ir::ArgType;
 
@@ -261,7 +268,7 @@ fn deferred_tensor(input: &Argument, path: &str, transpose: bool) -> Option<Pack
         path.to_string(),
         dtype,
         shape,
-        Some(ParamId::new().val()),
+        Some(stable_param_id(path)),
         move || -> Result<TensorData, PackError> {
             let mut data = input_clone.value().ok_or_else(|| {
                 PackError::ValidationError(format!(
@@ -300,6 +307,20 @@ fn transpose_2d(data: &burn::tensor::TensorData) -> burn::tensor::TensorData {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_parameter_id_is_stable_and_follows_its_path() {
+        assert_eq!(
+            stable_param_id("conv1.weight"),
+            stable_param_id("conv1.weight")
+        );
+        assert_ne!(
+            stable_param_id("conv1.weight"),
+            stable_param_id("conv1.bias")
+        );
+        // FNV-1a of the empty path is its offset basis
+        assert_eq!(stable_param_id(""), 0xcbf2_9ce4_8422_2325);
+    }
+
     use super::*;
     use onnx_ir::ir::{BoolStore, DType};
 
