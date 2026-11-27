@@ -206,8 +206,8 @@ fn get_rank_from_shape_input(node: &RawNode) -> Option<usize> {
             .as_ref()
             .filter(|dims| !dims.is_empty())
             .and_then(|dims| dims[0]),
-        ArgType::ScalarTensor(_) => Some(1),
-        _ => None,
+        // A one-element shape vector, as Reshape of a scalar to `[1]` or `[-1]` produces it
+        ArgType::ScalarTensor(_) | ArgType::ScalarNative(_) => Some(1),
     }
 }
 
@@ -355,20 +355,16 @@ impl NodeProcessor for ReshapeProcessor {
                 ArgType::Shape(_) => {
                     // Shape type is valid
                 }
-                ArgType::ScalarTensor(dtype) => {
-                    // ScalarTensor is rank 1; validate dtype like a 1D tensor
+                ArgType::ScalarTensor(dtype) | ArgType::ScalarNative(dtype) => {
+                    // A scalar here is a one-element shape vector: Reshape of a scalar to
+                    // `[1]` or `[-1]` keeps a scalar type (see `determine_output_type`).
+                    // Validate its dtype like a 1D tensor.
                     if *dtype != crate::ir::DType::I64 {
                         return Err(ProcessError::TypeMismatch {
-                            expected: "Shape ScalarTensor with dtype I64".to_string(),
-                            actual: format!("ScalarTensor with dtype {:?}", dtype),
+                            expected: "Shape scalar with dtype I64".to_string(),
+                            actual: format!("{:?}", node.inputs[1].ty),
                         });
                     }
-                }
-                _ => {
-                    return Err(ProcessError::TypeMismatch {
-                        expected: "Tensor, Shape, or ScalarTensor for shape input".to_string(),
-                        actual: format!("{:?}", node.inputs[1].ty),
-                    });
                 }
             }
         }
@@ -544,20 +540,14 @@ impl NodeProcessor for ReshapeProcessor {
                     }
                 }
             }
-            ArgType::ScalarTensor(_) => {
-                // ScalarTensor is rank 1 with a single element
+            ArgType::ScalarTensor(_) | ArgType::ScalarNative(_) => {
+                // A one-element shape vector
                 match node.inputs[1].value() {
                     Some(tensor_data) => ReshapeInput::Static(read_shape_values(&tensor_data)?),
                     None => {
                         ReshapeInput::Runtime(RuntimeInputRef::new(node.inputs[1].name.clone(), 1))
                     }
                 }
-            }
-            _ => {
-                return Err(ProcessError::TypeMismatch {
-                    expected: "Tensor, Shape, or ScalarTensor".to_string(),
-                    actual: format!("{:?}", node.inputs[1].ty),
-                });
             }
         };
 
@@ -1038,6 +1028,39 @@ mod tests {
         let config = processor.extract_config(&node, 16).unwrap();
         // No static value, so should be Runtime
         assert!(matches!(config.shape, ReshapeInput::Runtime(_)));
+    }
+
+    #[test]
+    fn test_reshape_scalar_native_shape_input() {
+        // A Reshape of a scalar to [-1] keeps a native scalar type (see
+        // `test_reshape_scalar_to_neg1_keeps_scalar`); a Reshape that takes it as its shape
+        // reads it as a one-element shape vector
+        let mut node = TestNodeBuilder::new(NodeType::Reshape, "test_reshape")
+            .input_tensor_f32("data", 4, None)
+            .add_input("shape", ArgType::ScalarNative(DType::I64))
+            .output_tensor_f32("reshaped", 0, None)
+            .build();
+
+        let processor = ReshapeProcessor;
+        processor
+            .infer_types(&mut node, 18, &OutputPreferences::new())
+            .unwrap();
+        assert!(matches!(&node.outputs[0].ty, ArgType::Tensor(t) if t.rank == 1));
+
+        let config = processor.extract_config(&node, 18).unwrap();
+        assert!(matches!(config.shape, ReshapeInput::Runtime(_)));
+    }
+
+    #[test]
+    fn test_reshape_scalar_native_shape_wrong_dtype() {
+        let mut node = TestNodeBuilder::new(NodeType::Reshape, "test_reshape")
+            .input_tensor_f32("data", 2, None)
+            .add_input("shape", ArgType::ScalarNative(DType::F32))
+            .output_tensor_f32("reshaped", 0, None)
+            .build();
+
+        let result = ReshapeProcessor.infer_types(&mut node, 18, &OutputPreferences::new());
+        assert!(matches!(result, Err(ProcessError::TypeMismatch { .. })));
     }
 
     #[test]

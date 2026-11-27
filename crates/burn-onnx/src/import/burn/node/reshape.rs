@@ -255,7 +255,11 @@ impl NodeCodegen for onnx_ir::reshape::ReshapeNode {
                         }
                     }
                     ArgType::ScalarNative(_) | ArgType::ScalarTensor(_) => {
-                        panic!("Reshape: shape argument cannot be scalar")
+                        // A one-element shape vector: Reshape of a scalar to `[1]` or `[-1]`
+                        let shape_value = scalar_as_i64(shape_arg, scope.arg(shape_arg));
+                        quote! {
+                            let #output = #input.reshape([#shape_value]);
+                        }
                     }
                 }
             }
@@ -592,6 +596,55 @@ mod tests {
         pub fn forward(&self, data: Tensor<3>, target_shape: [i64; 2]) -> Tensor<2> {
             let reshaped = data.reshape(target_shape);
             reshaped
+        }
+        ");
+    }
+
+    // Runtime shape with a native scalar argument: a one-element shape vector, as Reshape of a
+    // scalar to [-1] produces it
+    #[test]
+    fn test_reshape_runtime_with_scalar_native_arg() {
+        let config = ReshapeConfig {
+            shape: ReshapeInput::Runtime(RuntimeInputRef {
+                name: "numel".to_string(),
+                input_index: 1,
+            }),
+        };
+        let node = ReshapeNodeBuilder::new("reshape1")
+            .input_tensor("data", 3, DType::F32)
+            .input_scalar("numel", DType::I64)
+            .output_tensor("flat", 1, DType::F32)
+            .config(config)
+            .build();
+        let code = codegen_forward_default(&node);
+        assert_snapshot!(code, @r"
+        pub fn forward(&self, data: Tensor<3>, numel: i64) -> Tensor<1> {
+            let flat = data.reshape([numel]);
+            flat
+        }
+        ");
+    }
+
+    // Runtime shape with an on-device scalar argument
+    #[test]
+    fn test_reshape_runtime_with_scalar_tensor_arg() {
+        let config = ReshapeConfig {
+            shape: ReshapeInput::Runtime(RuntimeInputRef {
+                name: "numel".to_string(),
+                input_index: 1,
+            }),
+        };
+        let node = ReshapeNodeBuilder::new("reshape1")
+            .input_tensor("data", 3, DType::F32)
+            .input_scalar_tensor("numel", DType::I64)
+            .output_tensor("flat", 1, DType::F32)
+            .config(config)
+            .build();
+        let code = codegen_forward_default(&node);
+        assert_snapshot!(code, @r"
+        pub fn forward(&self, data: Tensor<3>, numel: Tensor<1, Int>) -> Tensor<1> {
+            let flat = data.reshape([(numel).into_scalar::<i64>()]);
+            flat
         }
         ");
     }

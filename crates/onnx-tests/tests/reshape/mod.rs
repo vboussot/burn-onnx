@@ -9,7 +9,8 @@ include_models!(
     reshape_shape_to_shape,
     reshape_shape_with_neg,
     reshape_shape_partial,
-    reshape_scalar_to_scalar
+    reshape_scalar_to_scalar,
+    reshape_scalar_shape
 );
 
 #[cfg(test)]
@@ -27,6 +28,19 @@ mod tests {
         let input = Tensor::<1>::from_floats([0., 1., 2., 3.], &device);
         let output = model.forward(input);
         let expected = TensorData::from([[0f32, 1., 2., 3.]]);
+
+        output.to_data().assert_eq(&expected, true);
+    }
+
+    #[test]
+    fn reshape_scalar_shape() {
+        // The shape is a one-element vector computed from the input's dimensions
+        let device = Default::default();
+        let model: reshape_scalar_shape::Model = reshape_scalar_shape::Model::new(&device);
+
+        let input = Tensor::<2>::from_floats([[0., 1., 2.], [3., 4., 5.]], &device);
+        let output = model.forward(input);
+        let expected = TensorData::from([0f32, 1., 2., 3., 4., 5.]);
 
         output.to_data().assert_eq(&expected, true);
     }
