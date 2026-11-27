@@ -66,6 +66,41 @@ fn normalize_axes(axes: &mut [i64], rank: usize, _node_name: &str) {
     }
 }
 
+/// ONNX requires `starts`, `ends`, `axes` and `steps` to have one entry per sliced axis.
+/// Only the lengths known at import time are compared: a runtime input's length is
+/// checked by the generated code.
+fn check_static_lengths(
+    node_name: &str,
+    starts: &SliceInput,
+    ends: &SliceInput,
+    axes: Option<&SliceInput>,
+    steps: Option<&SliceInput>,
+) -> Result<(), ProcessError> {
+    let lengths: Vec<(&str, usize)> = [
+        ("starts", Some(starts)),
+        ("ends", Some(ends)),
+        ("axes", axes),
+        ("steps", steps),
+    ]
+    .into_iter()
+    .filter_map(|(which, input)| match input {
+        Some(SliceInput::Static(values)) => Some((which, values.len())),
+        _ => None,
+    })
+    .collect();
+    if lengths.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+        return Err(ProcessError::Custom(format!(
+            "Slice: starts, ends, axes and steps must have the same length; node {node_name} has {}",
+            lengths
+                .iter()
+                .map(|(which, len)| format!("{which} of length {len}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// Calculate output length for slicing across a dimension.
 ///
 /// Follows ONNX/Python semantics: negative indices count from the end, and
@@ -397,6 +432,8 @@ impl NodeProcessor for SliceProcessor {
                 None
             };
 
+            check_static_lengths(&node.name, &starts, &ends, axes.as_ref(), steps.as_ref())?;
+
             return Ok(SliceConfig {
                 starts,
                 ends,
@@ -513,9 +550,7 @@ impl NodeProcessor for SliceProcessor {
             ));
         }
 
-        // TODO: Missing validation that starts, ends, axes, and steps have same length.
-        // ONNX spec requires: len(starts) == len(ends) == len(axes) == len(steps).
-        // Implementation doesn't validate this constraint, which could cause indexing errors.
+        check_static_lengths(&node.name, &starts, &ends, axes.as_ref(), steps.as_ref())?;
 
         // TODO: Missing validation that axes values are unique and in valid range [-rank, rank-1].
         // Duplicate axes or out-of-range axes should be rejected but aren't validated.
@@ -1048,6 +1083,29 @@ mod tests {
 
         let result = processor.extract_config(&node, 16);
         assert!(matches!(result, Err(ProcessError::Custom(_))));
+    }
+
+    #[test]
+    fn test_slice_mismatched_lengths_is_an_error() {
+        // An empty `ends` against one-element `starts` and `axes`, on a statically shaped
+        // input: the inputs are out of spec, so type inference must refuse them, not index
+        // past the end of `ends`.
+        let mut node = create_static_shape_slice_node(
+            vec![Some(1), Some(1), Some(4), Some(4)],
+            vec![0],
+            vec![],
+            vec![-1],
+            vec![1],
+        )
+        .build_with_graph_data(18);
+
+        let result = SliceProcessor.infer_types(&mut node, 18, &OutputPreferences::new());
+        match result {
+            Err(ProcessError::Custom(message)) => {
+                assert!(message.contains("ends of length 0"), "{message}")
+            }
+            other => panic!("expected a length error, got {other:?}"),
+        }
     }
 
     #[test]
